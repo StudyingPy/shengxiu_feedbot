@@ -1,5 +1,9 @@
 # 项目记忆
 
+- PTB 22.8 的 `document=文件句柄` 即使启用 local_mode 也会整包 read()。大文件用 `InputFile(..., read_file_handle=False)`，保持句柄存活到请求结束，每次重试重新打开；PrivateTmp 与容器路径不一定互通。
+- 自动部署使用独立安装的 `/usr/local/bin/feed-bot-deploy.sh`。更新仓库脚本后须核对并同步副本。部署是否成功查 Git 目录里的 `feed-bot-deployed` 和 `feed-bot-pending`，不能仅看 HEAD。
+- 原图文件、R2 和 Telegraph 缓存统一使用 `EHMode.cache_key`，按钮与配置仍使用 `mode.value`。缺少原图时显示图文件加 `_sample`，混合画质跳过页面缓存。
+
 - EH/EX 排查要分开记录 EH 的 HTTP 状态、EX 最终落在哪个站点、是否有画廊标题或缩略图区。匿名 EH 的 404 和 EX 的 HTTP 200 缺少子页都不能证明账号看到的画廊已删除。检查 Bot 生效的 Cookie 时要计入 SQLite 运行时设置对 YAML 的覆盖，仅核对设置来源和是否已配置。
 
 - Guest Mode 的回调来自 inline 消息，`CallbackQuery.message` 可能为 `None`；必须保存召唤时的 `Update` 与 `GuestReply`，并通过 `inline_message_id` 编辑。
@@ -7,7 +11,7 @@
 - 标准 Bot API 没有用 `inline_message_id` 删除 Guest inline 消息的方法；取消时只能短暂延迟后尝试兼容实现，失败则移除按钮并编辑为“已取消”。
 - Telegram Guest Mode 的官方协议是“当前消息提及 Bot 后产生 Guest query”；`reference_messages` 是被回复/引用内容的额外上下文。应用应提取当前消息和用户引用消息中的链接，但忽略 Bot 自己结果消息里的链接：普通回复（如“这个图片好棒”）静默，回复用户的链接并 `@bot` 时作为新任务。若普通回复仍触发，应重点检查真实 update 是否缺少引用字段、是否走了其它 update/handler 或旧进程。官方 Bot API 目前仍没有 `deleteGuestMessage`；社区对 inline 消息的常见处理也是用 `editMessage*` 清空/移除按钮。`deleteEphemeralMessage` 属于另一套 ephemeral 消息模型，不能接收 `inline_message_id`。
 - Guest Mode 从当前消息与用户引用消息中去重提取出多个作品链接时，先用 inline keyboard 让触发者选择一个，再进入对应作品原有详情流程；普通 Bot 消息监听仍按原逻辑逐个处理，不受影响。
-- Guest EH 的归档按钮复用 `_eh_run_with_mode(mode=ARCHIVE_*)`：后台下载并解包 archive，最终仍通过 Telegraph inline 回复交付，但队列类别仍应使用 `archive_zip`（与私聊归档一致），网页显示图模式才使用 `telegraph_publish`。另一个独立陷阱是 `PAGE_ORIGINAL` 在子页没有 `fullimg` 链接时会静默回退到 sample，但仍以 `page_original` 写入 cache，造成来源图与模式记录不一致；排查时要区分这条路径。
+- Guest EH 的归档按钮复用 `_eh_run_with_mode(mode=ARCHIVE_*)`：后台下载并解包 archive，最终仍通过 Telegraph inline 回复交付。群聊、私聊和 Guest 都按实际模式入队，归档用 `archive_zip`，网页用 `telegraph_publish`。
 - Guest Pixiv / nhentai 详情卡也要启动对应的 size prefetch；`_safe_update_card` 需像 `_safe_update_buttons` 一样用 `GuestReply` 对象身份校验，且回填时必须保留 Guest 专用键盘，不能套用私聊按钮。
 - Telegraph 完成态若要固定 Telegram 右侧小缩略图，不能只传 `disable_web_page_preview=False`；发送/编辑每个入口都要传 `LinkPreviewOptions(url=<页面 URL>, prefer_small_media=True)`。缓存命中、EH fallback、Pixiv、nhentai、zip2tph 与 Guest inline 路径需分别覆盖，否则同一功能会因入口不同恢复默认大预览。
 - `/zip2tph` 的本地 Bot API `local_mode` 不是“已配置即可”：PTB 会把 `getFile` 返回的绝对路径直接读入 bot 进程；telegram-bot-api 与 feed bot 分容器/分用户时，路径可见性和读权限必须单独验证。下载异常不能把 `str(e)` 原样回显（路径可能含敏感凭据），应按权限/路径不可见、Bot API 未配置、网络超时、损坏文件分别提示并对路径脱敏。

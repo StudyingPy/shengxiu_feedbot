@@ -120,6 +120,16 @@ cp deploy/feed-bot-deploy.sh /usr/local/bin/feed-bot-deploy.sh
 chmod 0755 /usr/local/bin/feed-bot-deploy.sh
 ```
 
+从 v0.16.0 起，部署脚本使用 `flock`（util-linux）串行处理推送。已有部署需更新独立副本，仓库内的脚本会随 Git 更新，`/usr/local/bin` 下的旧副本需要单独安装。可在仓库根目录执行
+
+```bash
+command -v flock
+bash -n deploy/feed-bot-deploy.sh
+sudo install -o root -g root -m 0755 deploy/feed-bot-deploy.sh /usr/local/bin/feed-bot-deploy.sh
+```
+
+首次运行会同步依赖并重启一次。脚本在仓库 Git 目录写入 `feed-bot-pending`，通过服务状态检查后才将它原子改名为 `feed-bot-deployed`。失败时修复原因后可重放同一条 GitHub webhook，即使 HEAD 已更新也会重新部署。仅在成功记录、本地 HEAD、远端版本一致、服务活跃且没有未完成部署时跳过。
+
 ### 5. 准备 webhook 配置目录与读取 bot 配置
 
 webhook 自身的配置目录与 bot 的配置目录是分开的，先创建前者：

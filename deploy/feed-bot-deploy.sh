@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 收到 GitHub webhook 后被 adnanh/webhook 调起。
-# 流程：fetch → 无变更则直接通知；有变更则 reset，按需 pip install，
-#       restart 服务，校验 systemd 状态。任一步失败立即通知 admin。
+# 流程：串行 fetch → 比对成功记录 → reset → 按需 pip install →
+#       restart 并校验 systemd 状态后原子写入成功记录。失败后可重放同一 webhook。
 #
 # 通知凭据查找顺序：
 #   1) /etc/feed-bot-webhook/env 里设置的 TG_BOT_TOKEN / TG_ADMIN_ID（override）
@@ -241,8 +241,22 @@ die() {
 
 cd "$REPO_DIR" || die "cd repo" "REPO_DIR=$REPO_DIR not accessible"
 
-OLD_REV=$(git rev-parse HEAD 2>/dev/null) || die "git rev-parse" "OLD_REV failed"
-log "old HEAD: $OLD_REV"
+# 锁放在仓库的 git 目录。后续 webhook 等锁后再 fetch，避免漏掉较新的 push。
+GIT_DIR_PATH=$(git rev-parse --absolute-git-dir) || die "git directory" ""
+exec 9>"$GIT_DIR_PATH/feed-bot-deploy.lock" || die "open deploy lock" ""
+flock -x 9 || die "flock" "需要 util-linux 的 flock"
+SUCCESS_FILE="$GIT_DIR_PATH/feed-bot-deployed"
+PENDING_FILE="$GIT_DIR_PATH/feed-bot-pending"
+HEAD_REV=$(git rev-parse HEAD 2>/dev/null) || die "git rev-parse" "HEAD failed"
+LAST_OK=""
+if [[ -s "$SUCCESS_FILE" ]]; then
+    read -r LAST_OK < "$SUCCESS_FILE" || LAST_OK=""
+    if [[ ! "$LAST_OK" =~ ^[0-9a-f]{40,64}$ ]] || ! git cat-file -e "${LAST_OK}^{commit}" 2>/dev/null; then
+        LAST_OK=""
+    fi
+fi
+OLD_REV=${LAST_OK:-$HEAD_REV}
+log "old HEAD: $HEAD_REV, last successful deployment: ${LAST_OK:-unknown}"
 
 if ! git fetch --quiet --tags origin "$BRANCH" 2>>"$LOG_FILE"; then
     die "git fetch" "see log above"
@@ -251,11 +265,20 @@ fi
 NEW_REV=$(git rev-parse "origin/${BRANCH}" 2>>"$LOG_FILE") || die "git rev-parse origin/${BRANCH}" ""
 log "new HEAD: $NEW_REV"
 
-if [[ "$OLD_REV" == "$NEW_REV" ]]; then
+if [[ "$LAST_OK" == "$NEW_REV" && "$HEAD_REV" == "$NEW_REV" && ! -e "$PENDING_FILE" ]] \
+    && systemctl is-active --quiet "$SERVICE_NAME"; then
     log "already up to date, skip"
     notify "ℹ️ feed-bot deploy: 无新提交" "$(build_summary "$OLD_REV" "$NEW_REV")"
     exit 0
 fi
+
+# 首次运行、上次中断或工作树版本与成功记录不符时，重新同步依赖。
+PYPROJECT_CHANGED=0
+if [[ -z "$LAST_OK" || -e "$PENDING_FILE" || "$HEAD_REV" != "$LAST_OK" ]] \
+    || ! git diff --quiet "$OLD_REV" "$NEW_REV" -- pyproject.toml; then
+    PYPROJECT_CHANGED=1
+fi
+printf '%s\n' "$NEW_REV" > "$PENDING_FILE" || die "write deployment state" ""
 
 # 推到新版本（hard reset 比 pull --ff-only 更明确；config.yaml 在 /etc 下，不受影响）
 if ! git reset --hard "origin/${BRANCH}" >>"$LOG_FILE" 2>&1; then
@@ -265,11 +288,8 @@ fi
 log "applying commits:"
 git log --format='  %h %s' "${OLD_REV}..${NEW_REV}" 2>>"$LOG_FILE" | tee -a "$LOG_FILE" >/dev/null
 
-# 检测 pyproject.toml 是否变了；变了才重装依赖
-PYPROJECT_CHANGED=0
-if git diff --name-only "${OLD_REV}..${NEW_REV}" 2>>"$LOG_FILE" | grep -q '^pyproject\.toml$'; then
-    PYPROJECT_CHANGED=1
-    log "pyproject.toml changed, running pip install -e ."
+if [[ "$PYPROJECT_CHANGED" == 1 ]]; then
+    log "syncing dependencies: pip install -e ."
     if ! "$VENV_PIP" install -e . --quiet >>"$LOG_FILE" 2>&1; then
         die "pip install" "$VENV_PIP install -e . 失败"
     fi
@@ -287,11 +307,14 @@ if ! systemctl is-active --quiet "$SERVICE_NAME"; then
     die "service not active after restart" "$(journalctl -u "$SERVICE_NAME" -n 40 --no-pager 2>&1 || true)"
 fi
 
+# 同目录 rename 同时撤销 pending 并更新成功版本，失败则保留 pending 供下次重试。
+mv -f -- "$PENDING_FILE" "$SUCCESS_FILE" || die "commit deployment state" ""
+
 # 成功通知
 SUMMARY=$(build_summary "$OLD_REV" "$NEW_REV")
 PIP_HINT=""
 if [[ "$PYPROJECT_CHANGED" == "1" ]]; then
-    PIP_HINT=$'\n📦 pyproject.toml 已变更，已重新 pip install -e .'
+    PIP_HINT=$'\n📦 已重新 pip install -e .'
 fi
 JOURNAL_TAIL=$(journalctl -u "$SERVICE_NAME" -n 10 --no-pager 2>/dev/null | tail -n 10 || true)
 

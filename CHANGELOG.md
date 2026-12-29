@@ -2,6 +2,11 @@
 
 ## 未发布 — 2026-12-30
 
+### 部署变更
+
+- 自动部署通过 `flock` 串行执行。只有依赖同步、服务重启与状态检查均成功才记录已部署版本，失败后可重放同一 webhook。[部署脚本](deploy/feed-bot-deploy.sh#L244)
+- 升级已有 webhook 时，确认系统提供 `flock` 并将新版脚本安装到 `/usr/local/bin/feed-bot-deploy.sh`。首次执行会同步依赖并重启服务，无新增配置项。[安装步骤](docs/DEPLOY.md#4-安装部署脚本)
+
 ### 修复
 
 - EH/EX 归档在后台线程独立解压，按路径自然排序并统一编号，避免重名覆盖、混入旧图片和特殊字符导致的坏链接。[归档解压](pixivfeed/provider/ehentai/_archive.py)
@@ -17,6 +22,7 @@
 
 ### 改动文件
 
+- `deploy/feed-bot-deploy.sh`、`docs/DEPLOY.md`、`tests/test_deploy.py`
 - `pixivfeed/provider/_common.py`、`pixivfeed/provider/ehentai/_modes.py`、`pixivfeed/storage/r2.py`
 - `tests/test_eh_image_sources.py`、`tests/test_r2_streaming.py`
 - `pixivfeed/channel/telegram/jobqueue.py`、`pixivfeed/channel/telegram/progress.py`、`pixivfeed/channel/telegram/constants.py`
