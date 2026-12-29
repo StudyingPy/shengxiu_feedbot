@@ -1,5 +1,19 @@
 # Changelog
 
+## 未发布 — 2026-12-30
+
+### 修复
+
+- **EH/EX 归档下载遇到 HTTP 429 时等待后重试**。H@H 节点的并发连接上限从 6 降至 2。遇到限流时按服务端的 `Retry-After` 等待，缺失或无效时依次等待 15 秒、30 秒，再用原链接单连接重试，最多两次，不重复申请归档。[并发限制](pixivfeed/provider/ehentai/_archive.py#L590)、[限流重试](pixivfeed/provider/ehentai/_archive.py#L876)
+- 详情卡、Guest 和 `/archive` 在限流重试耗尽后直接提示 HTTP 429，避免切换主站后由 404 掩盖限流原因。归档探测耗尽时显示最后一次失败原因，并跳过末次无效等待。[详情卡与 Guest](pixivfeed/provider/ehentai/__init__.py#L629)、[`/archive`](pixivfeed/channel/telegram/handlers.py#L4566)、[归档探测](pixivfeed/provider/ehentai/_archive.py#L726)
+
+### 改动文件
+
+- `pixivfeed/provider/ehentai/_archive.py`、`pixivfeed/provider/ehentai/__init__.py`
+- `pixivfeed/channel/telegram/handlers.py`
+- `tests/test_eh_archive_probe.py`、`tests/test_eh_archive_gp.py`
+- `docs/PROJECT_MEMORY.md`
+
 ## v0.15.0 — 2026-11-26
 
 ### 新增
