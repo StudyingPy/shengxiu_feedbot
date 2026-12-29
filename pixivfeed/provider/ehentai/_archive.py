@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 import zipfile
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
 from urllib.parse import urljoin
@@ -84,6 +86,26 @@ _ESTIMATED_SIZE_RE = re.compile(
 
 class ArchiveError(Exception):
     """archive 下载流程中的可识别失败。"""
+
+
+def _retry_after_seconds(value: str) -> int | None:
+    """Retry-After 可以是秒数或 HTTP 日期。缺失、无效时由调用方退避。"""
+    if not value:
+        return None
+    try:
+        if value.isdecimal():
+            return max(1, int(value))
+        return max(1, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+class ArchiveRateLimitedError(ArchiveError):
+    """节点限流。等待和重试由下载器负责，外层不能再立即切换地址。"""
+
+    def __init__(self, headers: httpx.Headers):
+        self.retry_after = _retry_after_seconds(headers.get("retry-after", "").strip())
+        super().__init__("归档下载被限流（HTTP 429），请稍后重试")
 
 
 class ArchiveLockedError(ArchiveError):
@@ -238,10 +260,10 @@ async def fetch_archive_sizes(
     # 不主动 invalidate session：prefetch 是只读探测，如果撞到 locked 状态
     # 应该让真正的下载流程去处理，而不是 prefetch 提前把 session 作废。
     if _ARCHIVE_LOCKED_RE.search(resp.text):
-        logger.debug(f"fetch_archive_sizes: session locked (skipped)")
+        logger.debug("fetch_archive_sizes: session locked (skipped)")
         return {}
     if _ARCHIVE_ERROR_RE.search(resp.text):
-        logger.debug(f"fetch_archive_sizes: archive denied (skipped)")
+        logger.debug("fetch_archive_sizes: archive denied (skipped)")
         return {}
 
     out: dict[EHMode, int] = {}
@@ -551,6 +573,7 @@ async def download_archive_with_timeout(
        立即抛 ArchiveLockedError。最多 6 次重试。
     2. 探测拿到 total 和"是否支持 Range"。支持且文件 ≥ min_parallel_size 时走多连接
        并发下载（H@H 节点单连接通常被限速）；否则单流。
+    3. HTTP 429 时先等 Retry-After 或退避，再用原链接单流重试，最多两次。
 
     显示通道（两种回调可选）：
     - `on_status(text)`：函数自己用 `ByteRateTracker` 拼好富文本（含 `[N线程]` /
@@ -561,7 +584,11 @@ async def download_archive_with_timeout(
     """
     sep = "&" if "?" in zip_url else "?"
     fetch_url = f"{zip_url}{sep}start=1" if "start=" not in zip_url else zip_url
-    logger.info(f"archive zip download starting: {fetch_url[:160]}")
+    download_host = httpx.URL(fetch_url).host
+    if download_host.endswith(".hath.network"):
+        # H@H 六路并发曾触发 429。保留小规模并发，限流后只走单流。
+        parallel = min(parallel, 2)
+    logger.info(f"archive zip download starting: {download_host}")
 
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest_zip.with_suffix(dest_zip.suffix + ".part")
@@ -592,7 +619,10 @@ async def download_archive_with_timeout(
                     client, fetch_url,
                 )
             except Exception as e:
-                logger.warning(f"archive zip probe attempt {i+1}/{max_attempts} errored: {e}")
+                reason = type(e).__name__
+                logger.warning(f"archive zip probe attempt {i+1}/{max_attempts} errored: {reason}")
+                if i + 1 == max_attempts:
+                    break
                 await asyncio.sleep(min(5 + i * 2, 15))
                 continue
 
@@ -612,7 +642,13 @@ async def download_archive_with_timeout(
                     "archive session locked (too many different locations)"
                 )
 
+            if status_code == 429:
+                raise ArchiveRateLimitedError(response_headers)
+
             if status_code in (404, 503, 502, 504):
+                reason = f"HTTP {status_code}"
+                if i + 1 == max_attempts:
+                    break
                 wait_s = min(5 + i * 2, 15)
                 logger.info(
                     f"archive zip probe got HTTP {status_code} (attempt {i+1}/{max_attempts}); "
@@ -666,6 +702,9 @@ async def download_archive_with_timeout(
                 or _ARCHIVER_CSS_RE.search(text) is not None
             )
             if is_archiver_page:
+                reason = f"HTTP {status_code} 归档中间页"
+                if i + 1 == max_attempts:
+                    break
                 wait_s = min(5 + i * 2, 15)
                 logger.info(
                     f"archive zip probe got archiver intermediate page "
@@ -684,16 +723,18 @@ async def download_archive_with_timeout(
                 f"archive zip probe got non-zip body (HTTP {status_code}): {preview!r}"
             )
 
-        raise ArchiveError(f"archive zip not ready after {max_attempts} probe attempts")
+        raise ArchiveError(f"archive zip not ready after {max_attempts} probe attempts ({reason})")
 
     async def _single_stream() -> None:
         async with client.stream("GET", fetch_url, headers=BASE_HEADERS) as resp:
+            if resp.status_code == 429:
+                raise ArchiveRateLimitedError(resp.headers)
             if resp.status_code != 200:
+                if resp.status_code == 404:
+                    prefix = await anext(resp.aiter_bytes(_ARCHIVE_PROBE_BYTES), b"")
+                    if b"too many different locations" in prefix.lower():
+                        raise ArchiveLockedError("archive session locked (too many different locations)")
                 raise ArchiveError(f"zip GET HTTP {resp.status_code}")
-            ct = resp.headers.get("content-type", "")
-            if "html" in ct.lower():
-                preview = (await resp.aread())[:200].decode("utf-8", errors="replace")
-                raise ArchiveError(f"expected zip but got HTML: {preview!r}")
             try:
                 total = int(resp.headers.get("content-length") or 0)
             except ValueError:
@@ -702,6 +743,10 @@ async def download_archive_with_timeout(
             last_emit = time.monotonic()
             with tmp.open("wb") as f:
                 async for chunk in resp.aiter_bytes(64 * 1024):
+                    if not tracker.done and not chunk.startswith(b"PK"):
+                        if b"too many different locations" in chunk.lower():
+                            raise ArchiveLockedError("archive session locked (too many different locations)")
+                        raise ArchiveError("归档下载返回非 ZIP 内容（HTTP 200）")
                     f.write(chunk)
                     tracker.add(len(chunk))
                     now = time.monotonic()
@@ -709,6 +754,8 @@ async def download_archive_with_timeout(
                         last_emit = now
                         await _emit_status(tracker.format("下载 zip", suffix="[单流]"))
                         await _emit_progress(tracker.done, total)
+            if not tracker.done:
+                raise ArchiveError("归档下载返回空文件")
             # 终态
             await _emit_status(tracker.format("下载 zip", suffix="[单流]"))
             await _emit_progress(tracker.done, total or tracker.done)
@@ -741,6 +788,8 @@ async def download_archive_with_timeout(
             with tmp.open("r+b") as f:
                 f.seek(start)
                 async with client.stream("GET", fetch_url, headers=headers) as resp:
+                    if resp.status_code == 429:
+                        raise ArchiveRateLimitedError(resp.headers)
                     if resp.status_code != 206:
                         raise ArchiveError(
                             f"range GET expected HTTP 206, got {resp.status_code} "
@@ -806,13 +855,15 @@ async def download_archive_with_timeout(
         await _emit_progress(total, total)
         tmp.replace(dest_zip)
 
-    async def _do() -> None:
+    async def _initial_download() -> None:
         await _emit_status("⏳ 探测下载链接...")
         total, supports_range = await _probe_zip()
         if supports_range and total >= min_parallel_size:
             try:
                 await _ranged_parallel(total)
                 return
+            except ArchiveRateLimitedError:
+                raise
             except Exception as e:
                 logger.warning(f"ranged parallel download failed, fallback to single stream: {e}")
                 if tmp.exists():
@@ -821,6 +872,26 @@ async def download_archive_with_timeout(
                     except OSError:
                         pass
         await _single_stream()
+
+    async def _do() -> None:
+        deadline = time.monotonic() + timeout_seconds
+        for attempt in range(3):
+            try:
+                if attempt == 0:
+                    await _initial_download()
+                else:
+                    # 不重复探测或申请，直接用原链接单流下载并校验 ZIP 头。
+                    await _single_stream()
+                return
+            except ArchiveRateLimitedError as exc:
+                delay = exc.retry_after or (15 * 2**attempt)
+                if attempt == 2 or delay >= deadline - time.monotonic():
+                    raise
+                # _ranged_parallel 已取消并等待全部分段，才能清理预分配的文件。
+                tmp.unlink(missing_ok=True)
+                logger.warning(f"archive HTTP 429 on {download_host}; retry single stream in {delay}s")
+                await _emit_status(f"⏳ 归档下载被限流（HTTP 429），{delay} 秒后单连接重试...")
+                await asyncio.sleep(delay)
 
     try:
         await asyncio.wait_for(_do(), timeout=timeout_seconds)
@@ -867,6 +938,7 @@ def extract_archive(zip_path: Path, dest_dir: Path) -> ArchiveResult:
 __all__ = [
     "EHMode",
     "ArchiveError",
+    "ArchiveRateLimitedError",
     "ArchiveLockedError",
     "ArchiveResult",
     "fetch_archiver_token",

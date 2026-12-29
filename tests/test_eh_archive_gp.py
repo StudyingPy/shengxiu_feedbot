@@ -10,6 +10,7 @@ import pixivfeed.provider.ehentai as eh_module
 from pixivfeed.provider.ehentai import EHArchiveError, EHentaiProvider, EHGallery
 from pixivfeed.provider.ehentai._archive import (
     ArchiveError,
+    ArchiveRateLimitedError,
     _fetch_probe_prefix,
     parse_gp_cost,
 )
@@ -137,6 +138,29 @@ def test_archive_pipeline_falls_back_from_hath_node(monkeypatch, tmp_path) -> No
         "https://node.hath.network/archive/123/token/1",
         "https://e-hentai.org/archive/123/token/1",
     ]
+
+
+def test_archive_pipeline_keeps_rate_limit_and_gp_without_main_fallback(monkeypatch, tmp_path) -> None:
+    node = "https://node.hath.network/archive/123/token/1"
+    attempts = []
+
+    async def fake_token(client, album_url):
+        return "token"
+
+    async def fake_request(*args):
+        return node, 1024, 41
+
+    async def limited(client, url, *args, **kwargs):
+        attempts.append(url)
+        raise ArchiveRateLimitedError(httpx.Headers())
+
+    monkeypatch.setattr(eh_module, "fetch_archiver_token", fake_token)
+    monkeypatch.setattr(eh_module, "request_archive", fake_request)
+    monkeypatch.setattr(eh_module, "download_archive_with_timeout", limited)
+    with pytest.raises(EHArchiveError, match="HTTP 429") as error:
+        asyncio.run(_provider(tmp_path)._archive_pipeline(object(), _gallery(), EHMode.ARCHIVE_ORG, tmp_path))
+    assert attempts == [node]
+    assert error.value.gp_cost == 41
 
 
 def test_archive_pipeline_names_empty_network_exception(monkeypatch, tmp_path) -> None:

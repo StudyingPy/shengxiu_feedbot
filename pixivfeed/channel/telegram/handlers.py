@@ -78,6 +78,7 @@ from ...provider.ehentai import _EHFamilyProvider as EHFamilyBase
 from ...provider.ehentai._archive import (
     ArchiveError,
     ArchiveLockedError,
+    ArchiveRateLimitedError,
     compute_archive_timeout,
     download_archive_with_timeout,
     fetch_archive_sizes,
@@ -4562,9 +4563,8 @@ async def _eh_archive_with_mode(
                             )
                             download_done = True
                             break
-                        except ArchiveLockedError:
-                            # session 已锁，所有 candidate 共用同一 session、refresh
-                            # 也救不了 —— 立即向外抛，由外层提示用户重新提交。
+                        except (ArchiveLockedError, ArchiveRateLimitedError):
+                            # 锁定或限流重试耗尽时不能立即换地址，避免掩盖真实原因。
                             raise
                         except ArchiveError as e:
                             last_err = e

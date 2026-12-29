@@ -34,6 +34,7 @@ from .._common import (
 from ._archive import (
     ArchiveError,
     ArchiveLockedError,
+    ArchiveRateLimitedError,
     compute_archive_timeout,
     download_archive_with_timeout,
     extract_archive,
@@ -625,7 +626,7 @@ class _EHFamilyProvider(Provider):
                     )
                     download_done = True
                     break
-                except ArchiveLockedError:
+                except (ArchiveLockedError, ArchiveRateLimitedError):
                     raise
                 except Exception as exc:
                     last_error = exc
@@ -654,7 +655,7 @@ class _EHFamilyProvider(Provider):
                                 on_progress=on_progress, on_status=on_status,
                             )
                             download_done = True
-                        except ArchiveLockedError:
+                        except (ArchiveLockedError, ArchiveRateLimitedError):
                             raise
                         except Exception as exc:
                             last_error = exc
