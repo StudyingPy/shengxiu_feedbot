@@ -9,7 +9,6 @@ import pytest
 
 from pixivfeed.storage import r2
 
-
 _FIRST = """<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
 <Contents><Key>file</Key><Size>10</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>
 <IsTruncated>true</IsTruncated><NextContinuationToken>abc</NextContinuationToken></ListBucketResult>"""

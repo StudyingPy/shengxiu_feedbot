@@ -67,6 +67,7 @@ from ...provider import GalleryImage, GalleryWork, ParsedRef, ProviderRegistry, 
 from ...provider._common import ARCHIVE_SORT
 from ...provider._size_prefetch import estimate_total_bytes
 from ...provider.ehentai import (
+    EHArchiveCancelled,
     EHArchiveError,
     EHError,
     EHGalleryUnavailable,
@@ -477,6 +478,7 @@ async def _enqueue(
     jq = _job_queue(context)
     cancel_token = uuid.uuid4().hex[:10] if cancellable else ""
     cancel_markup = _cancel_button(cancel_token) if cancel_token else None
+
     def _accepted(handle) -> None:
         if cancel_token:
             _CANCEL_TOKENS[cancel_token] = {"handle": handle, "owner_id": user_id}
@@ -1697,6 +1699,12 @@ async def _eh_run_with_mode(
                 gallery = await provider.fetch_and_download_with_mode(
                     ref, mode, on_progress=dl_hook, on_status=dl_status,
                 )
+            except EHArchiveCancelled as cancelled:
+                await _log_usage(
+                    context, update_or_query, kind=usage_kind, provider=ref.provider,
+                    ref_id=ref.id, gp_cost=cancelled.gp_cost, status="cancelled",
+                )
+                raise
             except EHArchiveError as e2:
                 await _log_usage(
                     context, update_or_query,
@@ -1715,6 +1723,12 @@ async def _eh_run_with_mode(
         else:
             await placeholder.edit_text(f"⚠️ {ref.provider}（{mode.label_zh}）失败：{e}")
             return
+    except EHArchiveCancelled as cancelled:
+        await _log_usage(
+            context, update_or_query, kind=usage_kind, provider=ref.provider,
+            ref_id=ref.id, gp_cost=cancelled.gp_cost, status="cancelled",
+        )
+        raise
     except EHArchiveError as e:
         await _log_usage(
             context, update_or_query,

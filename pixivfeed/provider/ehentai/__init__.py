@@ -60,6 +60,14 @@ class EHError(Exception):
     """e-hentai/exhentai 解析或下载失败的统一类型。"""
 
 
+class EHArchiveCancelled(asyncio.CancelledError):
+    """归档申请后取消，保留已知 GP，同时让队列仍按取消处理。"""
+
+    def __init__(self, gp_cost: int):
+        super().__init__()
+        self.gp_cost = gp_cost
+
+
 class EHArchiveError(EHError):
     """archive 申请后发生的失败，保留 chooser 显示的 GP 消耗。"""
 
@@ -674,8 +682,16 @@ class _EHFamilyProvider(Provider):
                     _describe_archive_exception(last_error)
                 ) from last_error
 
-            extract = await asyncio.to_thread(extract_archive, zip_path, work_dir)
+            # 取消协程不会停止线程。释放队列名额和删除 ZIP 前等待解压线程退出。
+            extraction = asyncio.create_task(asyncio.to_thread(extract_archive, zip_path, work_dir))
+            try:
+                extract = await asyncio.shield(extraction)
+            except asyncio.CancelledError:
+                await asyncio.gather(extraction, return_exceptions=True)
+                raise
             return extract.image_paths, gp_cost
+        except asyncio.CancelledError as exc:
+            raise EHArchiveCancelled(gp_cost) from exc
         except ArchiveLockedError as e:
             # session 已被锁；底层已自动 invalidate，让消息流上层用户看到提示而不是
             # "archive download failed" 的笼统错误。
@@ -757,6 +773,7 @@ __all__ = [
     "EHGallery",
     "EHError",
     "EHArchiveError",
+    "EHArchiveCancelled",
     "EHGalleryUnavailable",
     "EHMode",
     "EHSearchAuthError",

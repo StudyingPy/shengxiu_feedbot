@@ -13,7 +13,7 @@
 - 网页原图缺少下载链接时，回复和 ZIP 说明标注使用显示图的页数。原图使用独立的新缓存键，混合画质不写入原图页面缓存，旧链接仍保留。[图片来源](pixivfeed/provider/ehentai/__init__.py)
 - R2 列表响应损坏、对象字段不完整或分页标记异常时保留上次统计，跳过本轮清理。[R2 扫描](pixivfeed/storage/r2.py)
 - 修复任务启动时点击取消仍继续下载、结束后仍能取消、发布期间取消按钮重新出现的问题。取消排队任务立即释放个人名额。[任务队列](pixivfeed/channel/telegram/jobqueue.py)
-- EH/EX 发布、缓存或 Telegram 交付失败时仍记录已知 GP，只有成功交付才计为成功。[用量记录](pixivfeed/channel/telegram/handlers.py)
+- EH/EX 归档申请后取消、发布失败、缓存写入失败或 Telegram 交付失败时仍记录已知 GP，只有成功交付才计为成功。[用量记录](pixivfeed/channel/telegram/handlers.py)
 - Telegram 文件上传改为流式读取，限频重试重新打开文件，避免大归档整包占用内存。Pixiv 图片下载、写盘和 JPEG 转换共用并发上限。[文件交付](pixivfeed/channel/telegram/handlers.py)、[图片下载](pixivfeed/provider/pixiv/downloader.py)
 - 群聊 EH/EX 在入队时确定实际模式，归档走专用队列，避免占用多个发布任务名额。[群聊路由](pixivfeed/channel/telegram/handlers.py)
 

@@ -163,6 +163,23 @@ def test_archive_pipeline_keeps_rate_limit_and_gp_without_main_fallback(monkeypa
     assert error.value.gp_cost == 41
 
 
+@pytest.mark.asyncio
+async def test_archive_cancel_keeps_known_gp_and_cleans_partial(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    async def cancel(client, url, path, *args, **kwargs):
+        path.with_suffix(".zip.part").write_bytes(b"partial")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(eh_module, "fetch_archiver_token", AsyncMock(return_value="token"))
+    monkeypatch.setattr(eh_module, "request_archive", AsyncMock(return_value=("https://test.invalid/a", 1024, 37)))
+    monkeypatch.setattr(eh_module, "download_archive_with_timeout", cancel)
+    with pytest.raises(eh_module.EHArchiveCancelled) as error:
+        await _provider(tmp_path)._archive_pipeline(object(), _gallery(), EHMode.ARCHIVE_ORG, tmp_path)
+    assert error.value.gp_cost == 37
+    assert not list(tmp_path.iterdir())
+
+
 def test_archive_pipeline_names_empty_network_exception(monkeypatch, tmp_path) -> None:
     provider = _provider(tmp_path)
 

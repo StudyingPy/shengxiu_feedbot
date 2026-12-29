@@ -7,7 +7,7 @@ import pytest
 
 from pixivfeed.channel.telegram import handlers
 from pixivfeed.provider import ParsedRef
-from pixivfeed.provider.ehentai import EHGallery, EHMode, EHentaiProvider
+from pixivfeed.provider.ehentai import EHentaiProvider, EHGallery, EHMode
 from pixivfeed.provider.ehentai._archive import extract_archive
 from pixivfeed.storage.cache_keymap import cache_keys_for_path_segment
 

@@ -162,6 +162,24 @@ async def test_new_page_retries_only_delivery_and_logs_after_success(sleep, monk
 
 
 @pytest.mark.asyncio
+async def test_cancelled_download_logs_gp_and_propagates(monkeypatch):
+    provider, publisher, cache = _ctx(monkeypatch)
+    provider.fetch_and_download_with_mode = AsyncMock(side_effect=handlers.EHArchiveCancelled(37))
+    usage = AsyncMock()
+    monkeypatch.setattr(handlers, "_log_usage", usage)
+    with pytest.raises(asyncio.CancelledError):
+        await handlers._eh_run_with_mode(
+            SimpleNamespace(), SimpleNamespace(), ParsedRef("exhentai.org", "gallery", "10/key", ""),
+            mode=EHMode.ARCHIVE_ORG, placeholder=SimpleNamespace(edit_text=AsyncMock()),
+        )
+    usage.assert_awaited_once()
+    assert usage.await_args.kwargs["gp_cost"] == 37
+    assert usage.await_args.kwargs["status"] == "cancelled"
+    publisher.publish_gallery.assert_not_awaited()
+    cache.put.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["delivery", "cache", "publish", None])
 async def test_eh_usage_includes_known_gp_once(monkeypatch, failure):
     provider, publisher, cache = _ctx(monkeypatch)
