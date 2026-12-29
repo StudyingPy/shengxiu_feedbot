@@ -438,6 +438,7 @@ class R2Client:
         """
         results: list[R2Object] = []
         continuation: str | None = None
+        seen_tokens: set[str] = set()
         scanned_pages = 0
         client = await self._get_client()
         while True:
@@ -461,11 +462,19 @@ class R2Client:
                     scanned_pages=scanned_pages,
                     cause=f"HTTP {resp.status_code}: {resp.text[:200]}",
                 )
+            try:
+                page, cont = _parse_list_objects_v2(resp.text)
+                if cont is not None and cont in seen_tokens:
+                    raise ValueError("repeated R2 continuation token")
+            except (_ET.ParseError, ValueError, LookupError) as e:
+                raise R2ListIncomplete(
+                    partial_keys=results, scanned_pages=scanned_pages, cause=e,
+                ) from e
+            results.extend(page)
             scanned_pages += 1
-            results.extend(_parse_list_objects_v2(resp.text))
-            cont = _extract_continuation(resp.text)
             if cont is None:
                 break
+            seen_tokens.add(cont)
             continuation = cont
         return results
 
@@ -478,46 +487,33 @@ class R2Client:
 _S3_NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 
 
-def _parse_list_objects_v2(xml_text: str) -> list[R2Object]:
+def _parse_list_objects_v2(xml_text: str) -> tuple[list[R2Object], str | None]:
+    """整页验证后再返回，避免把破损的 HTTP 200 当成扫描完成。"""
+    root = _ET.fromstring(xml_text)
+    if root.tag not in (f"{_S3_NS}ListBucketResult", "ListBucketResult"):
+        raise ValueError("invalid R2 list response")
+    prefix = root.tag.removesuffix("ListBucketResult")
+    truncated = root.findtext(f"{prefix}IsTruncated", "").strip().lower()
+    if truncated not in ("true", "false"):
+        raise ValueError("invalid R2 IsTruncated")
+    token = root.findtext(f"{prefix}NextContinuationToken", "").strip()
+    if (truncated == "true") != bool(token):
+        raise ValueError("inconsistent R2 continuation token")
     out: list[R2Object] = []
-    try:
-        root = _ET.fromstring(xml_text)
-    except _ET.ParseError as e:
-        logger.warning(f"R2 LIST XML parse failed: {e}")
-        return out
-    for content in root.findall(f"{_S3_NS}Contents"):
-        key_el = content.find(f"{_S3_NS}Key")
-        size_el = content.find(f"{_S3_NS}Size")
-        lm_el = content.find(f"{_S3_NS}LastModified")
-        if key_el is None or size_el is None or lm_el is None:
-            continue
-        try:
-            size = int(size_el.text or "0")
-        except ValueError:
-            size = 0
-        # LastModified 形如 2026-05-15T03:40:00.000Z
-        try:
-            lm = _dt.datetime.strptime(lm_el.text or "", "%Y-%m-%dT%H:%M:%S.%fZ")
-        except ValueError:
-            try:
-                lm = _dt.datetime.strptime(lm_el.text or "", "%Y-%m-%dT%H:%M:%SZ")
-            except ValueError:
-                continue
-        lm = lm.replace(tzinfo=_dt.timezone.utc)
-        out.append(R2Object(key=key_el.text or "", size=size, last_modified=lm))
-    return out
-
-
-def _extract_continuation(xml_text: str) -> str | None:
-    try:
-        root = _ET.fromstring(xml_text)
-    except _ET.ParseError:
-        return None
-    truncated_el = root.find(f"{_S3_NS}IsTruncated")
-    if truncated_el is None or (truncated_el.text or "").lower() != "true":
-        return None
-    cont = root.find(f"{_S3_NS}NextContinuationToken")
-    return cont.text if cont is not None else None
+    for content in root.findall(f"{prefix}Contents"):
+        key = content.findtext(f"{prefix}Key")
+        size = content.findtext(f"{prefix}Size", "")
+        modified = content.findtext(f"{prefix}LastModified", "")
+        if not key or not size.isdecimal() or not modified:
+            raise ValueError("incomplete R2 object metadata")
+        timestamp = _dt.datetime.fromisoformat(modified)
+        if timestamp.tzinfo is None:
+            raise ValueError("missing R2 timestamp timezone")
+        out.append(R2Object(key=key, size=int(size), last_modified=timestamp))
+    count = root.findtext(f"{prefix}KeyCount")
+    if count is not None and int(count) != len(out):
+        raise ValueError("inconsistent R2 KeyCount")
+    return out, token or None
 
 
 # ---------------------------------------------------------------------------

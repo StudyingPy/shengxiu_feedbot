@@ -10,6 +10,40 @@ import pytest
 from pixivfeed.storage import r2
 
 
+_FIRST = """<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Contents><Key>file</Key><Size>10</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>
+<IsTruncated>true</IsTruncated><NextContinuationToken>abc</NextContinuationToken></ListBucketResult>"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", [
+    "<broken", "<Error/>", _FIRST, "<ListBucketResult/>",
+    "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+    "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
+    _FIRST.replace("<Size>10", "<Size>bad"),
+])
+async def test_incomplete_list_never_returns_partial_snapshot(second):
+    pages = iter([_FIRST, second])
+    client = _r2_client(httpx.MockTransport(lambda req: httpx.Response(200, text=next(pages))))
+    try:
+        with pytest.raises(r2.R2ListIncomplete) as error:
+            await client.list_all()
+        assert error.value.scanned_pages == 1
+        assert [obj.key for obj in error.value.partial_keys] == ["file"]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_valid_list_pagination():
+    pages = iter([_FIRST, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"])
+    client = _r2_client(httpx.MockTransport(lambda req: httpx.Response(200, text=next(pages))))
+    try:
+        assert [o.key for o in await client.list_all()] == ["file"]
+    finally:
+        await client.aclose()
+
+
 class _CallbackTransport(httpx.AsyncBaseTransport):
     """Unlike MockTransport, leave the request stream unbuffered for inspection."""
 

@@ -33,6 +33,11 @@ class EHMode(str, Enum):
         }[self]
 
     @property
+    def cache_key(self) -> str:
+        # 历史 page_original 可能含无标记的显示图，磁盘、R2 和 Telegraph 同步换键。
+        return "page_original_v2" if self == EHMode.PAGE_ORIGINAL else self.value
+
+    @property
     def is_archive(self) -> bool:
         return self in (EHMode.ARCHIVE_RES, EHMode.ARCHIVE_ORG)
 

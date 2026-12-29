@@ -11,7 +11,7 @@
    - “Click Here To Start Downloading” 链接
 4. GET 这个链接（带 ?start=1）拿到 zip，流式落盘。
 5. 解压到目标目录，删 zip。
-6. 按字典序排序图片为 page_index。
+6. 按路径自然排序，统一生成安全的图片名。
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import shutil
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -29,9 +31,11 @@ from urllib.parse import urljoin
 
 import httpx
 from bs4 import BeautifulSoup
+from natsort import natsorted
 
 from ...utils import ByteRateTracker, logger
 from .. import ProgressHook, StatusUpdater
+from .._common import ARCHIVE_SORT
 from ._modes import BASE_HEADERS, EHMode
 
 # 画廊页里的 Archive Download URL。新版页面常见形式只有 gid/token，旧页面可能带 or=。
@@ -906,32 +910,27 @@ async def download_archive_with_timeout(
 
 
 def extract_archive(zip_path: Path, dest_dir: Path) -> ArchiveResult:
-    """解压 zip 到 dest_dir。"""
+    """临时目录完整解压后再发布，仅返回本次的图片，避免旧文件和同名覆盖。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        names = sorted(n for n in zf.namelist() if not n.endswith("/"))
-        if not names:
-            raise ArchiveError(f"archive {zip_path} contains no files")
-        for name in names:
-            # 防止 zip slip
-            target = dest_dir / Path(name).name
-            with zf.open(name) as src, target.open("wb") as dst:
-                while True:
-                    chunk = src.read(64 * 1024)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-
     image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
-    images = sorted(
-        [p for p in dest_dir.iterdir() if p.suffix.lower() in image_exts],
-        key=lambda p: p.name,
-    )
-    if not images:
-        raise ArchiveError(f"archive {zip_path} has no recognizable images after extraction")
-
-    logger.info(f"extracted {len(images)} images from {zip_path.name}")
+    images: list[Path] = []
+    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".extract-") as staging:
+        with zipfile.ZipFile(zip_path) as zf:
+            members = [
+                info for info in zf.infolist()
+                if not info.is_dir() and Path(info.filename).suffix.lower() in image_exts
+            ]
+            if not members:
+                raise ArchiveError("archive has no recognizable images")
+            ordered = natsorted(members, key=lambda info: info.filename.replace("\\", "/"), alg=ARCHIVE_SORT)
+            for index, info in enumerate(ordered):
+                name = f"page-{index:05d}{Path(info.filename).suffix.lower()}"
+                with zf.open(info) as src, (Path(staging) / name).open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=256 * 1024)
+                images.append(dest_dir / name)
+        for path in images:
+            (Path(staging) / path.name).replace(path)
+    logger.info(f"extracted {len(images)} images from archive")
     return ArchiveResult(image_paths=images)
 
 

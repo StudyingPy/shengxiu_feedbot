@@ -4,6 +4,9 @@
 
 ### 修复
 
+- EH/EX 归档在后台线程独立解压，按路径自然排序并统一编号，避免重名覆盖、混入旧图片和特殊字符导致的坏链接。[归档解压](pixivfeed/provider/ehentai/_archive.py)
+- 网页原图缺少下载链接时，回复和 ZIP 说明标注使用显示图的页数。原图使用独立的新缓存键，混合画质不写入原图页面缓存，旧链接仍保留。[图片来源](pixivfeed/provider/ehentai/__init__.py)
+- R2 列表响应损坏、对象字段不完整或分页标记异常时保留上次统计，跳过本轮清理。[R2 扫描](pixivfeed/storage/r2.py)
 - 修复任务启动时点击取消仍继续下载、结束后仍能取消、发布期间取消按钮重新出现的问题。取消排队任务立即释放个人名额。[任务队列](pixivfeed/channel/telegram/jobqueue.py)
 - EH/EX 发布、缓存或 Telegram 交付失败时仍记录已知 GP，只有成功交付才计为成功。[用量记录](pixivfeed/channel/telegram/handlers.py)
 - Telegram 文件上传改为流式读取，限频重试重新打开文件，避免大归档整包占用内存。Pixiv 图片下载、写盘和 JPEG 转换共用并发上限。[文件交付](pixivfeed/channel/telegram/handlers.py)、[图片下载](pixivfeed/provider/pixiv/downloader.py)
@@ -14,6 +17,8 @@
 
 ### 改动文件
 
+- `pixivfeed/provider/_common.py`、`pixivfeed/provider/ehentai/_modes.py`、`pixivfeed/storage/r2.py`
+- `tests/test_eh_image_sources.py`、`tests/test_r2_streaming.py`
 - `pixivfeed/channel/telegram/jobqueue.py`、`pixivfeed/channel/telegram/progress.py`、`pixivfeed/channel/telegram/constants.py`
 - `tests/test_job_lifecycle.py`、`tests/test_telegram_final_retry.py`
 - `pixivfeed/provider/pixiv/downloader.py`、`tests/test_archive_delivery.py`、`tests/test_transfer_limits.py`

@@ -16,8 +16,11 @@ import asyncio
 from pathlib import Path
 
 import httpx
+from natsort import ns
 
 from ..utils import logger
+
+ARCHIVE_SORT = ns.INT | ns.PATH | ns.IGNORECASE | ns.PRESORT
 
 
 def make_http_client(

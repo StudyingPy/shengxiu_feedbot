@@ -15,7 +15,9 @@ fetch_and_download_with_mode(ref, mode)。
 
 from __future__ import annotations
 
+import asyncio
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -289,9 +291,10 @@ class _EHFamilyProvider(Provider):
         gallery = await self._fetch_gallery_meta(gid, token)
 
         # 针对每个 mode 单独建子目录，避免不同分辨率串图
-        work_dir = self.cache_dir / f"{self._cache_prefix()}_{gid}_{token}_{mode.value}"
+        work_dir = self.cache_dir / f"{self._cache_prefix()}_{gid}_{token}_{mode.cache_key}"
         work_dir.mkdir(parents=True, exist_ok=True)
         archive_gp_cost = 0
+        sample_indices: set[int] = set()
 
         async with self._make_client(mode) as client:
             if mode == EHMode.PAGE_SAMPLE:
@@ -303,10 +306,10 @@ class _EHFamilyProvider(Provider):
                 )
             elif mode == EHMode.PAGE_ORIGINAL:
                 image_urls = await self._extract_page_image_urls(
-                    client, gallery.image_page_urls, full=True,
+                    client, gallery.image_page_urls, full=True, sample_indices=sample_indices,
                 )
                 local_paths = await self._download_direct(
-                    client, image_urls, work_dir, on_progress=on_progress,
+                    client, image_urls, work_dir, on_progress=on_progress, sample_indices=sample_indices,
                 )
             else:  # archive
                 local_paths, archive_gp_cost = await self._archive_pipeline(
@@ -336,6 +339,7 @@ class _EHFamilyProvider(Provider):
                 "token": token,
                 "host": self.HOST,
                 "mode": mode.value,
+                "sample_fallback_pages": sorted(i + 1 for i in sample_indices),
                 # 只记录 archiver chooser 明确展示的 GP；网页逐页原图不纳入。
                 "archive_gp_cost": archive_gp_cost,
                 # 原始 tag 列表（["language:chinese", ...]）。翻译需要 ehtagdb
@@ -454,6 +458,7 @@ class _EHFamilyProvider(Provider):
         subpages: list[str],
         *,
         full: bool,
+        sample_indices: set[int] | None = None,
     ) -> list[str]:
         """对每个子页 GET → 抠图片 URL。
 
@@ -463,7 +468,7 @@ class _EHFamilyProvider(Provider):
         from asyncio import Semaphore, gather
         sem = Semaphore(self._shared_cfg.download_concurrency)
 
-        async def _one(sub_url: str) -> str:
+        async def _one(idx: int, sub_url: str) -> str:
             async with sem:
                 last_exc: Exception | None = None
                 for attempt in range(3):
@@ -483,13 +488,15 @@ class _EHFamilyProvider(Provider):
                         m_sample = _EH_IMAGE_RE.search(text)
                         if not m_sample:
                             raise EHError(f"subpage {sub_url}: image src not found")
+                        if full and sample_indices is not None:
+                            sample_indices.add(idx)
                         return m_sample.group(1)
                     except Exception as e:
                         last_exc = e
                 assert last_exc is not None
                 raise last_exc
 
-        return list(await gather(*(_one(u) for u in subpages)))
+        return list(await gather(*(_one(i, u) for i, u in enumerate(subpages))))
 
     async def _download_direct(
         self,
@@ -498,6 +505,7 @@ class _EHFamilyProvider(Provider):
         work_dir: Path,
         *,
         on_progress: ProgressHook = None,
+        sample_indices: set[int] | None = None,
     ) -> list[Path]:
         """直接下载图片到本地。每张图按 idx 命名。"""
         from asyncio import Lock, Semaphore, gather
@@ -506,7 +514,8 @@ class _EHFamilyProvider(Provider):
         dests: list[Path] = []
         for idx, url in enumerate(urls):
             ext = safe_ext_from_url(url, default=".jpg")
-            dests.append(work_dir / f"p{idx}{ext}")
+            suffix = "_sample" if sample_indices and idx in sample_indices else ""
+            dests.append(work_dir / f"p{idx}{suffix}{ext}")
 
         total = len(urls)
         done = 0
@@ -558,6 +567,7 @@ class _EHFamilyProvider(Provider):
         """
         album_url = f"https://{self.HOST}/g/{gallery.gallery_id}/{gallery.token}"
         gp_cost = 0
+        zip_path = work_dir / f"archive-{uuid.uuid4().hex}.zip"
         try:
             archiver_token = await fetch_archiver_token(client, album_url)
             zip_url, estimated, gp_cost = await request_archive(
@@ -579,8 +589,6 @@ class _EHFamilyProvider(Provider):
                     f"[{self.HOST}/{gallery.gallery_id}] zip url obtained "
                     f"(estimated size unknown, timeout {timeout}s), downloading..."
                 )
-
-            zip_path = work_dir / "archive.zip"
 
             # H@H 临时节点偶发连接超时或返回 5xx。/archive 直出路径已经有
             # H@H → 主站的备用下载，但链接详情卡也走这里，必须共享同一回退策略。
@@ -666,13 +674,7 @@ class _EHFamilyProvider(Provider):
                     _describe_archive_exception(last_error)
                 ) from last_error
 
-            extract = extract_archive(zip_path, work_dir)
-            # 删 zip（节省空间，按你之前的选择）
-            try:
-                zip_path.unlink()
-            except OSError:
-                pass
-
+            extract = await asyncio.to_thread(extract_archive, zip_path, work_dir)
             return extract.image_paths, gp_cost
         except ArchiveLockedError as e:
             # session 已被锁；底层已自动 invalidate，让消息流上层用户看到提示而不是
@@ -692,6 +694,12 @@ class _EHFamilyProvider(Provider):
                 f"archive pipeline failed: {_describe_archive_exception(e)}",
                 gp_cost=gp_cost,
             ) from e
+        finally:
+            for path in (zip_path, zip_path.with_suffix(".zip.part")):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("archive temporary file cleanup failed")
 
 
 def _describe_archive_exception(exc: BaseException | None) -> str:

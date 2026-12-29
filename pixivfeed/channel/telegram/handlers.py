@@ -35,7 +35,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from natsort import natsorted, ns
+from natsort import natsorted
 from PIL import Image
 
 try:
@@ -64,6 +64,7 @@ from telegram.ext import ContextTypes
 from ...config import Config
 from ...lifecycle import start_background_task
 from ...provider import GalleryImage, GalleryWork, ParsedRef, ProviderRegistry, StatusUpdater
+from ...provider._common import ARCHIVE_SORT
 from ...provider._size_prefetch import estimate_total_bytes
 from ...provider.ehentai import (
     EHArchiveError,
@@ -1598,7 +1599,7 @@ async def _eh_run_with_mode(
     # **必须**同步更新 pixivfeed/storage/cache_keymap.py 的反向映射规则，否则
     # R2 LRU / cache_dir cleanup 清掉底层图片后无法联动失效该行 cache，导致用户
     # 重提相同链接命中坏 URL。
-    cache_kind = f"{ref.provider}/gallery/{mode.value}"
+    cache_kind = f"{ref.provider}/gallery/{mode.cache_key}"
     cached = await tg_cache.get(cache_kind, ref.id)
     if cached is not None:
         # PR-2 durability gate：force_r2 admin 在非 durable 行视为 miss 重发；
@@ -1664,7 +1665,7 @@ async def _eh_run_with_mode(
             if fallback is None:
                 return
             ref, _gallery_meta, provider = fallback
-            cache_kind = f"{ref.provider}/gallery/{mode.value}"
+            cache_kind = f"{ref.provider}/gallery/{mode.cache_key}"
             cached = await tg_cache.get(cache_kind, ref.id)
             eff_force = _effective_force_r2(context, force_r2)
             if cached is not None and not (eff_force and not cached.durable):
@@ -1762,15 +1763,17 @@ async def _eh_run_with_mode(
             await placeholder.edit_text(f"⚠️ 发布失败：{e}")
             return
 
-        await tg_cache.put(
-            cache_kind, ref.id, pub.primary_url,
-            page_count=pub.page_count,
-            durable=pub.durable,
-            r2_image_count=pub.r2_image_count,
-            fallback_image_count=pub.fallback_image_count,
-            fallback_reason=pub.fallback_reason,
-        )
-        suffix = _r2_skipped_suffix(pub, r2_enabled=config.storage.r2.enabled)
+        warning = _sample_fallback_notice(gallery)
+        if not warning:
+            await tg_cache.put(
+                cache_kind, ref.id, pub.primary_url,
+                page_count=pub.page_count,
+                durable=pub.durable,
+                r2_image_count=pub.r2_image_count,
+                fallback_image_count=pub.fallback_image_count,
+                fallback_reason=pub.fallback_reason,
+            )
+        suffix = warning + _r2_skipped_suffix(pub, r2_enabled=config.storage.r2.enabled)
         await retry_on_rate_limit(
             placeholder.edit_text,
             pub.primary_url + suffix,
@@ -3947,7 +3950,7 @@ def _sort_archive_members(members: list[tuple[str, int]]) -> list[tuple[str, int
     return natsorted(
         members,
         key=lambda item: item[0],
-        alg=ns.INT | ns.PATH | ns.IGNORECASE | ns.PRESORT,
+        alg=ARCHIVE_SORT,
     )
 
 
@@ -4632,7 +4635,7 @@ async def _eh_archive_with_mode(
                 stem=_safe_zip_name(f"{gallery.title}_{mode.value}")
                     or f"{ref.provider}_{gid}_{token}_{mode.value}",
                 caption=_archive_caption(
-                    gallery.title, ref, mode_label=mode.label_zh,
+                    gallery.title, ref, mode_label=mode.label_zh + _sample_fallback_notice(gallery),
                 ),
                 reply_to=reply_to_message_id or placeholder.message_id,
                 cleanup_progress=reply_to_message_id is not None,
@@ -5405,6 +5408,14 @@ def _source_url_for_ref(ref: ParsedRef) -> str | None:
         if gid.isdigit() and re.fullmatch(r"[0-9a-fA-F]+", token):
             return f"https://{ref.provider}/g/{gid}/{token}/"
     return None
+
+
+def _sample_fallback_notice(gallery: GalleryWork) -> str:
+    pages = gallery.extra_vars.get("sample_fallback_pages", [])
+    if not pages:
+        return ""
+    numbers = "、".join(map(str, pages[:10])) + ("…" if len(pages) > 10 else "")
+    return f"\n\n⚠️ {len(pages)} 页缺少原图链接，已使用显示图（第 {numbers} 页）。"
 
 
 def _archive_caption(
