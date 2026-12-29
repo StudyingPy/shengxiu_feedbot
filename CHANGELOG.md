@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布 — 2026-12-30
+## v0.16.0 — 2026-12-30
 
 ### 部署变更
 
@@ -9,16 +9,15 @@
 
 ### 修复
 
-- EH/EX 归档在后台线程独立解压，按路径自然排序并统一编号，避免重名覆盖、混入旧图片和特殊字符导致的坏链接。[归档解压](pixivfeed/provider/ehentai/_archive.py)
-- 网页原图缺少下载链接时，回复和 ZIP 说明标注使用显示图的页数。原图使用独立的新缓存键，混合画质不写入原图页面缓存，旧链接仍保留。[图片来源](pixivfeed/provider/ehentai/__init__.py)
-- R2 列表响应损坏、对象字段不完整或分页标记异常时保留上次统计，跳过本轮清理。[R2 扫描](pixivfeed/storage/r2.py)
-- 修复任务启动时点击取消仍继续下载、结束后仍能取消、发布期间取消按钮重新出现的问题。取消排队任务立即释放个人名额。[任务队列](pixivfeed/channel/telegram/jobqueue.py)
-- EH/EX 归档申请后取消、发布失败、缓存写入失败或 Telegram 交付失败时仍记录已知 GP，只有成功交付才计为成功。[用量记录](pixivfeed/channel/telegram/handlers.py)
-- Telegram 文件上传改为流式读取，限频重试重新打开文件，避免大归档整包占用内存。Pixiv 图片下载、写盘和 JPEG 转换共用并发上限。[文件交付](pixivfeed/channel/telegram/handlers.py)、[图片下载](pixivfeed/provider/pixiv/downloader.py)
-- 群聊 EH/EX 在入队时确定实际模式，归档走专用队列，避免占用多个发布任务名额。[群聊路由](pixivfeed/channel/telegram/handlers.py)
-
-- **EH/EX 归档下载遇到 HTTP 429 时等待后重试**。H@H 节点的并发连接上限从 6 降至 2。遇到限流时按服务端的 `Retry-After` 等待，缺失或无效时依次等待 15 秒、30 秒，再用原链接单连接重试，最多两次，不重复申请归档。[并发限制](pixivfeed/provider/ehentai/_archive.py#L590)、[限流重试](pixivfeed/provider/ehentai/_archive.py#L876)
-- 详情卡、Guest 和 `/archive` 在限流重试耗尽后直接提示 HTTP 429，避免切换主站后由 404 掩盖限流原因。归档探测耗尽时显示最后一次失败原因，并跳过末次无效等待。[详情卡与 Guest](pixivfeed/provider/ehentai/__init__.py#L629)、[`/archive`](pixivfeed/channel/telegram/handlers.py#L4566)、[归档探测](pixivfeed/provider/ehentai/_archive.py#L726)
+- EH/EX 归档在后台线程独立解压，按路径自然排序并统一编号，避免重名覆盖、混入旧图片和特殊字符导致的坏链接。[归档解压](pixivfeed/provider/ehentai/_archive.py#L912)
+- 网页原图缺少下载链接时，回复和 ZIP 说明标注使用显示图的页数。原图使用独立的新缓存键，混合画质不写入原图页面缓存，旧链接仍保留。[图片来源](pixivfeed/provider/ehentai/__init__.py#L305)
+- R2 列表响应损坏、对象字段不完整或分页标记异常时保留上次统计，跳过本轮清理。[R2 扫描](pixivfeed/storage/r2.py#L430)
+- 修复任务启动时点击取消仍继续下载、结束后仍能取消、发布期间取消按钮重新出现的问题。取消排队任务立即释放个人名额。[任务队列](pixivfeed/channel/telegram/jobqueue.py#L194)
+- EH/EX 归档申请后取消、发布失败、缓存写入失败或 Telegram 交付失败时仍记录已知 GP，只有成功交付才计为成功。[用量记录](pixivfeed/channel/telegram/handlers.py#L1758)
+- Telegram 文件上传改为流式读取，限频重试重新打开文件，避免大归档整包占用内存。Pixiv 图片下载、写盘和 JPEG 转换共用并发上限。[文件交付](pixivfeed/channel/telegram/handlers.py#L4769)、[图片下载](pixivfeed/provider/pixiv/downloader.py#L103)
+- 群聊 EH/EX 在入队时确定实际模式，归档走专用队列，避免占用多个发布任务名额。[群聊路由](pixivfeed/channel/telegram/handlers.py#L1385)
+- **EH/EX 归档下载遇到 HTTP 429 时等待后重试**。H@H 节点的并发连接上限从 6 降至 2。遇到限流时按服务端的 `Retry-After` 等待，缺失或无效时依次等待 15 秒、30 秒，再用原链接单连接重试，最多两次，不重复申请归档。[并发限制](pixivfeed/provider/ehentai/_archive.py#L594)、[限流重试](pixivfeed/provider/ehentai/_archive.py#L880)
+- 详情卡、Guest 和 `/archive` 在限流重试耗尽后直接提示 HTTP 429，避免切换主站后由 404 掩盖限流原因。归档探测耗尽时显示最后一次失败原因，并跳过末次无效等待。[详情卡与 Guest](pixivfeed/provider/ehentai/__init__.py#L645)、[`/archive`](pixivfeed/channel/telegram/handlers.py#L4577)、[归档探测](pixivfeed/provider/ehentai/_archive.py#L730)
 
 ### 改动文件
 
@@ -31,7 +30,7 @@
 - `pixivfeed/provider/ehentai/_archive.py`、`pixivfeed/provider/ehentai/__init__.py`
 - `pixivfeed/channel/telegram/handlers.py`
 - `tests/test_eh_archive_probe.py`、`tests/test_eh_archive_gp.py`
-- `docs/PROJECT_MEMORY.md`
+- `docs/PROJECT_MEMORY.md`、`pyproject.toml`、`pixivfeed/__init__.py`
 
 ## v0.15.0 — 2026-11-26
 
