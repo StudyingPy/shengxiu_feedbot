@@ -17,6 +17,3 @@ TG_UPLOAD_TIMEOUT = 3600
 
 # eh/ex 模式按钮的 pending 记录 TTL：超时认为用户放弃。
 PENDING_TTL = 600
-
-# Cancel token 兜底 TTL：任务正常结束/取消会主动清理，这里仅防异常路径下 dict 无限增长。
-CANCEL_TOKEN_TTL = 3600

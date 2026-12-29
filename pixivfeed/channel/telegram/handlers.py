@@ -31,6 +31,7 @@ import unicodedata
 import uuid
 import zipfile
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -119,7 +120,6 @@ from ...utils import (
 )
 from .auth import is_admin, is_authorized
 from .constants import (
-    CANCEL_TOKEN_TTL,
     LOCAL_BOT_API_DOCUMENT_LIMIT,
     PENDING_TTL,
     TG_DOCUMENT_LIMIT,
@@ -409,12 +409,9 @@ def _is_timeout_exc(e: BaseException) -> bool:
 
 
 # 全局 cancel token → JobHandle 表，按钮 callback_data 用短 token 索引
-# 任务完成或取消后会被清理；超过 1 小时未清也会被 _gc_pending 顺便清。
-_CANCEL_TOKENS: dict[str, object] = {}   # token -> dict(handle, owner_id, ts)
-
-# placeholder.message_id -> 当前应该保留的 reply_markup（None 表示已经显式去掉）。
-# Progress 实例化时从这里读，使每次进度更新都能保留按钮。_drop_cancel_button 会清成 None。
-_PLACEHOLDER_MARKUPS: dict[int, object] = {}
+# 任务上下文隔离不同聊天中相同的 message_id；任务结束或进入交付阶段即撤销。
+_CANCEL_TOKENS: dict[str, dict] = {}
+_ACTIVE_CANCEL: ContextVar[str] = ContextVar("active_cancel", default="")
 
 
 def _cancel_button(token: str) -> InlineKeyboardMarkup:
@@ -426,14 +423,9 @@ def _cancel_button(token: str) -> InlineKeyboardMarkup:
 def _attach_progress_markup(progress, placeholder) -> None:
     """工作函数构造 Progress 后调一次：把 placeholder 上当前的 cancel 按钮同步给 progress，
     避免每次 progress.update 时 edit_text 把按钮抹掉。"""
-    if placeholder is None:
-        return
-    mid = getattr(placeholder, "message_id", None)
-    if mid is None:
-        return
-    markup = _PLACEHOLDER_MARKUPS.get(mid)
-    if markup is not None:
-        progress.set_markup(markup)
+    token = _ACTIVE_CANCEL.get()
+    if token in _CANCEL_TOKENS:
+        progress.set_markup(_cancel_button(token))
 
 
 async def _gate_disk_space(
@@ -484,8 +476,17 @@ async def _enqueue(
     jq = _job_queue(context)
     cancel_token = uuid.uuid4().hex[:10] if cancellable else ""
     cancel_markup = _cancel_button(cancel_token) if cancel_token else None
-    if cancel_markup is not None:
-        _PLACEHOLDER_MARKUPS[placeholder.message_id] = cancel_markup
+    def _accepted(handle) -> None:
+        if cancel_token:
+            _CANCEL_TOKENS[cancel_token] = {"handle": handle, "owner_id": user_id}
+
+    async def _run() -> None:
+        reset = _ACTIVE_CANCEL.set(cancel_token)
+        try:
+            await coro_factory()
+        finally:
+            _ACTIVE_CANCEL.reset(reset)
+            _CANCEL_TOKENS.pop(cancel_token, None)
 
     async def _on_position(pos: int) -> None:
         # pos = 自己之前还有几个等待中
@@ -526,26 +527,18 @@ async def _enqueue(
         # 任务被取消后清表
         if cancel_token:
             _CANCEL_TOKENS.pop(cancel_token, None)
-        _PLACEHOLDER_MARKUPS.pop(placeholder.message_id, None)
 
     handle = await jq.submit(
         category,
         user_id=user_id,
-        coro_factory=coro_factory,
+        coro_factory=_run,
+        on_accepted=_accepted,
         on_position=_on_position,
         on_started=_on_started,
         on_reject=_on_reject,
         on_cancelled=_on_cancelled,
     )
-    if handle is None:
-        return False
-    if cancel_token:
-        _CANCEL_TOKENS[cancel_token] = {
-            "handle": handle,
-            "owner_id": user_id,
-            "ts": time.time(),
-        }
-    return True
+    return handle is not None
 
 
 def _pixiv_provider(registry: ProviderRegistry) -> PixivProvider | None:
@@ -717,13 +710,6 @@ def _gc_pending() -> None:
     ]
     for k in search_expired:
         _SEARCH_STATES.pop(k, None)
-    # 顺便清过期 cancel token
-    cancel_expired = [
-        k for k, v in _CANCEL_TOKENS.items()
-        if now - v.get("ts", 0) > CANCEL_TOKEN_TTL  # type: ignore[union-attr]
-    ]
-    for k in cancel_expired:
-        _CANCEL_TOKENS.pop(k, None)
 
 
 def _eh_mode_buttons(
@@ -1711,12 +1697,12 @@ async def _eh_run_with_mode(
                     ref, mode, on_progress=dl_hook, on_status=dl_status,
                 )
             except EHArchiveError as e2:
-                await placeholder.edit_text(f"⚠️ ExHentai（{mode.label_zh}）失败：{e2}")
                 await _log_usage(
                     context, update_or_query,
                     kind=usage_kind, provider=ref.provider, ref_id=ref.id,
                     gp_cost=e2.gp_cost, status="failed",
                 )
+                await placeholder.edit_text(f"⚠️ ExHentai（{mode.label_zh}）失败：{e2}")
                 return
             except EHError as e2:
                 await placeholder.edit_text(f"⚠️ ExHentai（{mode.label_zh}）失败：{e2}")
@@ -1729,12 +1715,12 @@ async def _eh_run_with_mode(
             await placeholder.edit_text(f"⚠️ {ref.provider}（{mode.label_zh}）失败：{e}")
             return
     except EHArchiveError as e:
-        await placeholder.edit_text(f"⚠️ {ref.provider}（{mode.label_zh}）失败：{e}")
         await _log_usage(
             context, update_or_query,
             kind=usage_kind, provider=ref.provider, ref_id=ref.id,
             gp_cost=e.gp_cost, status="failed",
         )
+        await placeholder.edit_text(f"⚠️ {ref.provider}（{mode.label_zh}）失败：{e}")
         return
     except EHError as e:
         await placeholder.edit_text(f"⚠️ {ref.provider}（{mode.label_zh}）失败：{e}")
@@ -1748,61 +1734,60 @@ async def _eh_run_with_mode(
         max(0, int(gallery.extra_vars.get("archive_gp_cost", 0)))
         if mode.is_archive else 0
     )
-    page_title, page_header, page_footer = _resolve_templates(config, ref.provider)
-
-    _inject_eh_tags_block(gallery, context)
-    await _drop_cancel_button(placeholder)
-    pub_hook = make_item_hook(p, "发布 Telegra.ph 页面")
-    try:
-        pub = await publisher.publish_gallery(
-            gallery,
-            page_title_template=page_title,
-            page_header_template=page_header,
-            page_footer_template=page_footer,
-            on_progress=pub_hook,
-            on_status=p.update,
-            force_r2=force_r2,
-        )
-    except Exception as e:
-        logger.exception(f"{ref.provider} publish_gallery failed for {ref.id}")
-        await placeholder.edit_text(f"⚠️ 发布失败：{e}")
-        await _log_usage(
-            context, update_or_query,
-            kind=usage_kind, provider=ref.provider, ref_id=ref.id,
-            gp_cost=archive_gp_cost, status="failed",
-        )
-        return
-
-    await tg_cache.put(
-        cache_kind, ref.id, pub.primary_url,
-        page_count=pub.page_count,
-        durable=pub.durable,
-        r2_image_count=pub.r2_image_count,
-        fallback_image_count=pub.fallback_image_count,
-        fallback_reason=pub.fallback_reason,
-    )
-    suffix = _r2_skipped_suffix(pub, r2_enabled=config.storage.r2.enabled)
-    await retry_on_rate_limit(
-        placeholder.edit_text,
-        pub.primary_url + suffix,
-        link_preview_options=_small_link_preview(pub.primary_url),
-        reply_markup=extras_markup,
-        parse_mode=ParseMode.HTML if suffix else None,
-    )
-    # 用量：消息流走 telegraph 发布。bytes_in 估为图片合计，bytes_out 为 0（没回发文件）。
     total_bytes = 0
     for img in gallery.images:
         try:
             total_bytes += img.local_path.stat().st_size
         except OSError:
             pass
-    await _log_usage(
-        context, update_or_query,
-        kind=usage_kind,
-        provider=ref.provider, ref_id=ref.id,
-        gp_cost=archive_gp_cost,
-        bytes_in=total_bytes,
-    )
+    outcome = "failed"
+    try:
+        page_title, page_header, page_footer = _resolve_templates(config, ref.provider)
+
+        _inject_eh_tags_block(gallery, context)
+        await _drop_cancel_button(placeholder, p)
+        pub_hook = make_item_hook(p, "发布 Telegra.ph 页面")
+        try:
+            pub = await publisher.publish_gallery(
+                gallery,
+                page_title_template=page_title,
+                page_header_template=page_header,
+                page_footer_template=page_footer,
+                on_progress=pub_hook,
+                on_status=p.update,
+                force_r2=force_r2,
+            )
+        except Exception as e:
+            logger.exception(f"{ref.provider} publish_gallery failed for {ref.id}")
+            await placeholder.edit_text(f"⚠️ 发布失败：{e}")
+            return
+
+        await tg_cache.put(
+            cache_kind, ref.id, pub.primary_url,
+            page_count=pub.page_count,
+            durable=pub.durable,
+            r2_image_count=pub.r2_image_count,
+            fallback_image_count=pub.fallback_image_count,
+            fallback_reason=pub.fallback_reason,
+        )
+        suffix = _r2_skipped_suffix(pub, r2_enabled=config.storage.r2.enabled)
+        await retry_on_rate_limit(
+            placeholder.edit_text,
+            pub.primary_url + suffix,
+            link_preview_options=_small_link_preview(pub.primary_url),
+            reply_markup=extras_markup,
+            parse_mode=ParseMode.HTML if suffix else None,
+        )
+        outcome = "ok"
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        # 发布成功不代表链接已送达；缓存和 Telegram 异常也要记录已发生的 GP。
+        await _log_usage(
+            context, update_or_query, kind=usage_kind, provider=ref.provider, ref_id=ref.id,
+            gp_cost=archive_gp_cost, bytes_in=total_bytes, status=outcome,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1815,8 +1800,7 @@ async def _drop_cancel_button(placeholder, progress=None) -> None:
 
     progress 非 None 时同时把它持有的 markup 清掉，避免下次 update 把按钮加回来。
     """
-    if placeholder is not None:
-        _PLACEHOLDER_MARKUPS.pop(getattr(placeholder, "message_id", -1), None)
+    _CANCEL_TOKENS.pop(_ACTIVE_CANCEL.get(), None)
     if progress is not None:
         progress.set_markup(None)
     try:
@@ -1857,11 +1841,12 @@ async def _handle_job_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.answer(f"⚠️ 取消失败：{e}", show_alert=True)
         return
     _CANCEL_TOKENS.pop(token, None)
+    if status not in ("queued", "running"):
+        await query.answer("任务已结束或已取消")
+        return
     await query.answer({
         "queued": "已取消（排队中）",
         "running": "已请求取消（正在运行）",
-        "finished": "任务已结束",
-        "already-cancelled": "任务已被取消",
     }.get(status, "已取消"))
     try:
         await query.edit_message_text(
@@ -2959,7 +2944,7 @@ async def _send_via_telegraph_generic(
     page_title, page_header, page_footer = _resolve_templates(config, ref.provider)
 
     _inject_eh_tags_block(gallery, context)
-    await _drop_cancel_button(placeholder)
+    await _drop_cancel_button(placeholder, p)
     pub_hook = make_item_hook(p, "发布 Telegra.ph 页面")
     try:
         pub = await publisher.publish_gallery(
@@ -3082,7 +3067,7 @@ async def _send_pixiv_illust_via_telegraph(
         return
 
     t = config.templates.illust
-    await _drop_cancel_button(placeholder)
+    await _drop_cancel_button(placeholder, p)
     pub_hook = make_item_hook(p, "发布 Telegra.ph 页面")
     try:
         pub = await publisher.publish_gallery(
@@ -3274,6 +3259,7 @@ async def _send_pixiv_illust_direct(
     is_group = chat is not None and chat.type in ("group", "supergroup")
     use_spoiler = is_group and (illust.work.x_restrict or 0) >= 1
 
+    await _drop_cancel_button(placeholder, p)
     try:
         if len(illust.images) == 1:
             img = illust.images[0]
@@ -3873,7 +3859,7 @@ async def _process_zip_to_telegraph(
             raw_name, flags=re.IGNORECASE,
         ).strip() or "图片包"
 
-        await _drop_cancel_button(placeholder)
+        await _drop_cancel_button(placeholder, progress)
         await progress.status("⏳ 发布到 Telegra.ph...")
 
         # 构造 GalleryWork 走通用 publish_gallery 路径——R2 上传 + size guard +
@@ -4662,6 +4648,9 @@ async def _eh_archive_with_mode(
                 except OSError:
                     pass
             await _emit_usage(status="ok", bin_=total_bytes, bout=total_bytes)
+    except asyncio.CancelledError:
+        await _emit_usage(status="cancelled", gp=gp_cost)
+        raise
     except ArchiveLockedError:
         # session 被锁：尝试调 invalidate_sessions 让用户下次重新提交能拿干净链接。
         # 不自动重试本次任务 —— session 已废，重试同样会失败。
@@ -4692,6 +4681,8 @@ async def _eh_archive_with_mode(
     except Exception as e:
         logger.exception(f"/archive eh {ref.id} mode={mode} failed")
         await progress.finish(f"⚠️ 处理失败：{e}")
+    finally:
+        # _emit_usage 幂等；失败提示本身无法发送时也保留账目。
         await _emit_usage(status="failed", gp=gp_cost)
 
 

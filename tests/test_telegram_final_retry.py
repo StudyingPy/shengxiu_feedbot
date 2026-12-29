@@ -162,6 +162,40 @@ async def test_new_page_retries_only_delivery_and_logs_after_success(sleep, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["delivery", "cache", "publish", None])
+async def test_eh_usage_includes_known_gp_once(monkeypatch, failure):
+    provider, publisher, cache = _ctx(monkeypatch)
+    provider.fetch_and_download_with_mode = AsyncMock(
+        return_value=SimpleNamespace(images=[], extra_vars={"archive_gp_cost": 37})
+    )
+    publisher.publish_gallery.return_value = SimpleNamespace(
+        primary_url="https://telegra.ph/test", page_count=1, durable=True,
+        r2_image_count=1, fallback_image_count=0, fallback_reason="",
+    )
+    usage = AsyncMock()
+    monkeypatch.setattr(handlers, "_log_usage", usage)
+    placeholder = SimpleNamespace(edit_text=AsyncMock(), edit_reply_markup=AsyncMock())
+    if failure == "cache":
+        cache.put.side_effect = RuntimeError("cache")
+    if failure == "publish":
+        publisher.publish_gallery.side_effect = RuntimeError("publish")
+    if failure == "delivery":
+        placeholder.edit_text.side_effect = [None, RuntimeError("delivery")]
+    task = handlers._eh_run_with_mode(
+        SimpleNamespace(), SimpleNamespace(), ParsedRef("exhentai.org", "gallery", "10/key", ""),
+        mode=EHMode.ARCHIVE_ORG, placeholder=placeholder,
+    )
+    if failure in ("cache", "delivery"):
+        with pytest.raises(RuntimeError, match=failure):
+            await task
+    else:
+        await task
+    usage.assert_awaited_once()
+    assert usage.await_args.kwargs["gp_cost"] == 37
+    assert usage.await_args.kwargs["status"] == ("failed" if failure else "ok")
+
+
+@pytest.mark.asyncio
 async def test_progress_finish_retries_and_propagates_exhaustion(sleep):
     message = SimpleNamespace(edit_text=AsyncMock(side_effect=[RetryAfter(30), True]))
     progress = Progress(message)

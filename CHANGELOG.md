@@ -4,6 +4,8 @@
 
 ### 修复
 
+- 修复任务启动时点击取消仍继续下载、结束后仍能取消、发布期间取消按钮重新出现的问题。取消排队任务立即释放个人名额。[任务队列](pixivfeed/channel/telegram/jobqueue.py)
+- EH/EX 发布、缓存或 Telegram 交付失败时仍记录已知 GP，只有成功交付才计为成功。[用量记录](pixivfeed/channel/telegram/handlers.py)
 - Telegram 文件上传改为流式读取，限频重试重新打开文件，避免大归档整包占用内存。Pixiv 图片下载、写盘和 JPEG 转换共用并发上限。[文件交付](pixivfeed/channel/telegram/handlers.py)、[图片下载](pixivfeed/provider/pixiv/downloader.py)
 - 群聊 EH/EX 在入队时确定实际模式，归档走专用队列，避免占用多个发布任务名额。[群聊路由](pixivfeed/channel/telegram/handlers.py)
 
@@ -12,6 +14,8 @@
 
 ### 改动文件
 
+- `pixivfeed/channel/telegram/jobqueue.py`、`pixivfeed/channel/telegram/progress.py`、`pixivfeed/channel/telegram/constants.py`
+- `tests/test_job_lifecycle.py`、`tests/test_telegram_final_retry.py`
 - `pixivfeed/provider/pixiv/downloader.py`、`tests/test_archive_delivery.py`、`tests/test_transfer_limits.py`
 - `pixivfeed/provider/ehentai/_archive.py`、`pixivfeed/provider/ehentai/__init__.py`
 - `pixivfeed/channel/telegram/handlers.py`

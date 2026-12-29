@@ -94,6 +94,7 @@ class Progress:
         """终态：强制刷新，限频时等待重试，耗尽后向上传播。"""
         full = self._full(text)
         async with self._lock:
+            self.set_markup(None)
             await self._do_edit(full, final=True)
 
 

@@ -36,6 +36,7 @@ class _Item:
     on_started: Callable[[], Awaitable[None]] | None = field(default=None, compare=False)
     on_cancelled: Callable[[], Awaitable[None]] | None = field(default=None, compare=False)
     cancelled: bool = field(default=False, compare=False)
+    finished: bool = field(default=False, compare=False)
     # 任务跑起来后塞进去，给 cancel() 用
     running_task: "asyncio.Task | None" = field(default=None, compare=False)
     enqueued_at: float = field(default_factory=time.monotonic, compare=False)
@@ -51,12 +52,15 @@ class JobHandle:
         """返回取消的状态描述：'queued' / 'running' / 'finished' / 'already-cancelled'。"""
         if self.item.cancelled:
             return "already-cancelled"
+        if self.item.finished or (self.item.running_task is not None and self.item.running_task.done()):
+            return "finished"
         if self.item.running_task is not None:
             self.item.cancelled = True
             self.item.running_task.cancel()
             return "running"
         # 还在队列里
         self.item.cancelled = True
+        self.queue._remove_pending(self.item)
         return "queued"
 
 
@@ -87,6 +91,17 @@ class _CategoryQueue:
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
+        while not self._queue.empty():
+            item = self._queue.get_nowait()
+            self._remove_pending(item)
+            item.cancelled = True
+            item.finished = True
+            self._queue.task_done()
+            if item.on_cancelled:
+                try:
+                    await item.on_cancelled()
+                except Exception as e:
+                    logger.debug(f"on_cancelled callback failed: {e}")
 
     @property
     def pending_count(self) -> int:
@@ -100,12 +115,20 @@ class _CategoryQueue:
     def user_pending(self, user_id: int) -> int:
         return len(self._user_pending.get(user_id, []))
 
+    def _remove_pending(self, item: _Item) -> None:
+        pending = self._user_pending.get(item.user_id)
+        if pending and item in pending:
+            pending.remove(item)
+            if not pending:
+                del self._user_pending[item.user_id]
+
     async def submit(
         self,
         *,
         user_id: int,
         is_admin: bool,
         coro_factory: Callable[[], Awaitable[None]],
+        on_accepted: Callable[[JobHandle], None] | None = None,
         on_position: Callable[[int], Awaitable[None]] | None = None,
         on_reject: Callable[[str], Awaitable[None]] | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
@@ -142,7 +165,9 @@ class _CategoryQueue:
             on_cancelled=on_cancelled,
         )
         self._user_pending.setdefault(user_id, []).append(item)
-        await self._queue.put(item)
+        handle = JobHandle(item=item, queue=self)
+        if on_accepted:
+            on_accepted(handle)
         ahead = self.pending_count - 1
         logger.info(
             f"job [{self.name}] seq={item.seq} user={user_id} prio={item.priority} "
@@ -155,9 +180,27 @@ class _CategoryQueue:
             pos = self.pending_count - 1   # 自己之前还有几个
             try:
                 await on_position(pos)
+            except asyncio.CancelledError:
+                await handle.cancel()
+                if on_cancelled:
+                    await on_cancelled()
+                raise
             except Exception as e:
                 logger.debug(f"on_position callback failed: {e}")
-        return JobHandle(item=item, queue=self)
+        # 先结束排队消息编辑，防止慢响应把已经完成的消息覆盖回排队状态。
+        self._queue.put_nowait(item)
+        return handle
+
+    async def _run_item(self, item: _Item) -> None:
+        # 启动提示也属于可取消任务，不能在挂起期间留下取消盲区。
+        if item.on_started:
+            try:
+                await item.on_started()
+            except Exception as e:
+                logger.debug(f"on_started callback failed: {e}")
+        if item.cancelled:
+            raise asyncio.CancelledError
+        await item.coro_factory()
 
     async def _worker_loop(self, idx: int) -> None:
         while not self._stop:
@@ -166,14 +209,7 @@ class _CategoryQueue:
             except asyncio.CancelledError:
                 break
             try:
-                # 从 user_pending 里移除
-                lst = self._user_pending.get(item.user_id, [])
-                try:
-                    lst.remove(item)
-                    if not lst:
-                        self._user_pending.pop(item.user_id, None)
-                except ValueError:
-                    pass
+                self._remove_pending(item)
 
                 if item.cancelled:
                     logger.info(
@@ -192,14 +228,9 @@ class _CategoryQueue:
                     f"job [{self.name}] seq={item.seq} user={item.user_id} "
                     f"prio={item.priority} starting (waited {wait_s:.1f}s)"
                 )
-                if item.on_started:
-                    try:
-                        await item.on_started()
-                    except Exception as e:
-                        logger.debug(f"on_started callback failed: {e}")
                 t0 = time.monotonic()
                 # 把 coro 包成 Task 以便外部 cancel
-                task = asyncio.create_task(item.coro_factory())
+                task = asyncio.create_task(self._run_item(item))
                 item.running_task = task
                 try:
                     await task
@@ -229,6 +260,7 @@ class _CategoryQueue:
                     item.running_task = None
                     self._running -= 1
             finally:
+                item.finished = True
                 self._queue.task_done()
 
 
@@ -261,6 +293,7 @@ class JobQueueManager:
         *,
         user_id: int,
         coro_factory: Callable[[], Awaitable[None]],
+        on_accepted: Callable[[JobHandle], None] | None = None,
         on_position: Callable[[int], Awaitable[None]] | None = None,
         on_reject: Callable[[str], Awaitable[None]] | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
@@ -273,6 +306,7 @@ class JobQueueManager:
             user_id=user_id,
             is_admin=self.is_admin(user_id),
             coro_factory=coro_factory,
+            on_accepted=on_accepted,
             on_position=on_position,
             on_reject=on_reject,
             on_started=on_started,
