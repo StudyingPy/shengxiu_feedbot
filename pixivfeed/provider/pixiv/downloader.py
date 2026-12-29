@@ -149,10 +149,10 @@ class PixivDownloader:
             async with self._sem:
                 logger.debug(f"[{pid}] downloading p{idx}: {url}")
                 data = await self.api.download_image(url)
-            original_path.write_bytes(data)
-
-            # 派生 JPEG（CPU 密集，扔到线程池避免阻塞事件循环）
-            await asyncio.to_thread(_to_tg_photo, data, tgphoto_path)
+                # 原图仍驻留内存时不能释放名额，否则慢速转码会积压整部作品。
+                await asyncio.to_thread(original_path.write_bytes, data)
+                await asyncio.to_thread(_to_tg_photo, data, tgphoto_path)
+                del data
 
             logger.debug(
                 f"[{pid}] p{idx} done: original={original_path.stat().st_size}B "
@@ -162,8 +162,14 @@ class PixivDownloader:
             return DownloadedImage(idx, original_path, tgphoto_path, url)
 
         tasks = [_one(i, url) for i, url in enumerate(original_urls)]
-        results = await asyncio.gather(*tasks)
-        return results
+        pending = [asyncio.create_task(task) for task in tasks]
+        try:
+            return await asyncio.gather(*pending)
+        finally:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Novel
@@ -181,7 +187,7 @@ class PixivDownloader:
             return path
         async with self._sem:
             data = await self.api.download_image(cover_url)
-        path.write_bytes(data)
+            await asyncio.to_thread(path.write_bytes, data)
         return path
 
     async def download_novel_embed(self, nid: str, image_id: str, url: str) -> Path:
@@ -194,7 +200,7 @@ class PixivDownloader:
             return path
         async with self._sem:
             data = await self.api.download_image(url)
-        path.write_bytes(data)
+            await asyncio.to_thread(path.write_bytes, data)
         return path
 
 

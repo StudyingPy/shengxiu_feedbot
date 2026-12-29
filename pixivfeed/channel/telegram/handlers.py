@@ -49,6 +49,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
+    InputFile,
     InputMediaPhoto,
     InputTextMessageContent,
     LinkPreviewOptions,
@@ -1386,6 +1387,13 @@ async def _handle_ref(
         if chat is not None and chat.type == "private":
             await _eh_offer_modes(update, context, ref, force_r2=force_r2)
         else:
+            _, registry, *_ = _ctx(context)
+            provider = _eh_provider(registry, ref.provider)
+            if provider is None:
+                await update.message.reply_text(f"⚠️ {ref.provider} 未启用")
+                return
+            # 运行时设置可在排队期间变化，队列和实际下载必须使用同一份模式。
+            selected_mode = provider.default_mode
             placeholder = await update.message.reply_text(
                 f"⏳ 已收到（{ref.provider}），准备处理..."
             )
@@ -1395,13 +1403,13 @@ async def _handle_ref(
 
             async def _do() -> None:
                 await _eh_run_with_mode(
-                    update, context, ref, mode=None, placeholder=placeholder,
+                    update, context, ref, mode=selected_mode, placeholder=placeholder,
                     force_r2=force_r2,
                 )
 
             await _enqueue(
                 context,
-                category="telegraph_publish",
+                category="archive_zip" if selected_mode.is_archive else "telegraph_publish",
                 user_id=user_id,
                 placeholder=placeholder,
                 work_label=f"{ref.provider} 处理中...",
@@ -4787,7 +4795,7 @@ async def _send_zip_file(
         upload_t0 = time.monotonic()
         stop_heartbeat = asyncio.Event()
 
-        async def _heartbeat() -> None:
+        async def _heartbeat(stop_heartbeat=stop_heartbeat, upload_t0=upload_t0) -> None:
             while not stop_heartbeat.is_set():
                 try:
                     await asyncio.wait_for(stop_heartbeat.wait(), timeout=5.0)
@@ -4804,7 +4812,8 @@ async def _send_zip_file(
             with open(zip_path, "rb") as f:
                 await context.bot.send_document(
                     chat_id=chat_id,
-                    document=f,
+                    # PTB 默认对文件句柄直接 read()，即使 local_mode 也会整包驻留。
+                    document=InputFile(f, filename=zip_path.name, read_file_handle=False),
                     filename=zip_path.name,
                     caption=caption[:1024] if caption else None,
                     parse_mode=caption_parse_mode,
@@ -4824,7 +4833,9 @@ async def _send_zip_file(
             break
         except TGRetryAfter as e:
             # TG 限频：等 retry_after 秒后重试。e.retry_after 是 PTB 提供的属性。
-            wait_s = int(getattr(e, "retry_after", 30)) + 1
+            stop_heartbeat.set()
+            delay = e.retry_after
+            wait_s = (delay.total_seconds() if isinstance(delay, _dt.timedelta) else float(delay)) + 1
             if upload_attempts >= 3:
                 await progress.finish(
                     f"⚠️ 上传 {file_label} 被 TG 限频（已重试 {upload_attempts} 次）：{e}\n"

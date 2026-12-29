@@ -52,7 +52,9 @@ class _Bot:
         self.calls: list[dict] = []
 
     async def send_document(self, **kwargs) -> None:
-        kwargs["document"].read()
+        stream = kwargs["document"].input_file_content
+        assert not stream.closed and stream.tell() == 0
+        stream.read(1)
         self.calls.append(kwargs)
 
 
